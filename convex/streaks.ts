@@ -5,13 +5,24 @@ import { verifyGDTransfer } from "./lib/verifyPayment";
 
 export const STREAK_FREEZE_COST_GD = "20";
 
+// Convex's deterministic runtime only supports `new Date(numberMs)`; the no-arg
+// `new Date()` and `new Date("YYYY-MM-DD")` string form both throw
+// "new Date() with non-number arguments is not supported". Build dates from
+// numeric timestamps only.
 function todayUTC(): string {
-  return new Date().toISOString().slice(0, 10); // "YYYY-MM-DD"
+  return new Date(Date.now()).toISOString().slice(0, 10); // "YYYY-MM-DD"
+}
+
+// Parse a "YYYY-MM-DD" string to a UTC millisecond timestamp using only numeric
+// Date APIs (Date.UTC), so it stays valid inside Convex functions.
+function ymdToMs(ymd: string): number {
+  const [y, m, d] = ymd.split("-").map(Number);
+  return Date.UTC(y, m - 1, d);
 }
 
 function daysBetween(a: string, b: string): number {
   const msPerDay = 24 * 60 * 60 * 1000;
-  return Math.round((new Date(b).getTime() - new Date(a).getTime()) / msPerDay);
+  return Math.round((ymdToMs(b) - ymdToMs(a)) / msPerDay);
 }
 
 // Called from games.ts when a game completes. Increments the streak once per
