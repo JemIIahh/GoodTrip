@@ -25,6 +25,16 @@ const GuessMap = dynamic(() => import("@/components/game/GuessMap"), { ssr: fals
 const ROUND_MAX_SCORE = 500; // matches calcScore's max in convex/games.ts
 const CONFETTI_COLORS = ["#7C3AED", "#A78BFA", "#F5F0FF", "#FFD700"];
 
+// Paid hints (G$). Costs mirror HINT_COSTS in convex/hints.ts — the backend is
+// the source of truth and re-checks the paid amount on-chain.
+const HINT_TIERS = [
+  { type: "region-reveal", label: "Region", cost: "10" },
+  { type: "area-narrow",   label: "Narrow area", cost: "25" },
+  { type: "place-clue",    label: "Place", cost: "50" },
+] as const;
+
+type HintType = (typeof HINT_TIERS)[number]["type"];
+
 function celebrateRound(ratio: number) {
   confetti({
     particleCount: Math.round(40 + ratio * 120),
@@ -51,7 +61,11 @@ export default function PlayPage() {
   const contracts = getContractAddresses();
   const goodDollar = useGoodDollarClaim();
   const streakInfo = useQuery(api.streaks.getStreakInfo, address ? { playerAddress: address } : "skip");
-  const buyStreakFreeze = useMutation(api.streaks.purchaseStreakFreeze);
+  const buyStreakFreeze = useAction(api.streaks.purchaseStreakFreeze);
+  const purchaseHint = useAction(api.hints.purchaseHint);
+  // Hints bought for the current round: hintType → revealed text. Cleared on
+  // every new round so a paid hint never leaks into the next location.
+  const [hints, setHints] = useState<Record<string, string>>({});
 
   // ── Profile (all-time, from chain) ───────────────────────────────────────────
   const [username, setUsername]         = useState<string | null>(null);
@@ -80,7 +94,7 @@ export default function PlayPage() {
   const game        = useQuery(api.games.getGame, gameId ? { gameId } : "skip");
 
   const currentRoundData = game?.rounds?.find(
-    (r: { roundNumber: number; locationId: string }) => r.roundNumber === currentRound
+    (r: { _id: Id<"rounds">; roundNumber: number; locationId: string }) => r.roundNumber === currentRound
   );
   const locationId = currentRoundData?.locationId as Id<"locations"> | undefined;
   const location   = useQuery(api.locations.getLocationForRound,
@@ -111,6 +125,7 @@ export default function PlayPage() {
       setChainError(null);
       setMapExpanded(false);
       setImgZoom(1);
+      setHints({});
     });
   }, [inviteMatchId, address, gameId, createInviteGame]);
 
@@ -149,6 +164,7 @@ export default function PlayPage() {
     setChainError(null);
     setMapExpanded(false);
     setImgZoom(1);
+    setHints({});
   }
 
   async function handleConfirm() {
@@ -226,6 +242,34 @@ export default function PlayPage() {
     return buyStreakFreeze({ playerAddress: address, txHash });
   }
 
+  // Pays for a hint with G$ (same treasury-transfer flow as buyFreezeOnChain),
+  // then hands the txHash to the backend, which verifies the payment on-chain
+  // and returns the reveal for the current round's location.
+  async function buyHintOnChain(hintType: HintType, cost: string) {
+    if (!address || !walletClient) throw new Error("Connect your wallet first.");
+    const roundId = currentRoundData?._id;
+    if (!roundId) throw new Error("No active round yet — try again in a moment.");
+    const treasury = process.env.NEXT_PUBLIC_TREASURY_ADDRESS as `0x${string}` | undefined;
+    if (!treasury) throw new Error("Treasury address isn't configured for this network yet.");
+
+    const tokenAddress = getTokenAddress("GD");
+    const decimals = await publicClient.readContract({ address: tokenAddress, abi: ERC20_ABI, functionName: "decimals" });
+    const amount = parseUnits(cost, decimals);
+
+    await ensureChain(walletClient);
+    const { request } = await publicClient.simulateContract({
+      address: tokenAddress,
+      abi: ERC20_ABI,
+      functionName: "transfer",
+      args: [treasury, amount],
+      account: address as `0x${string}`,
+    });
+    const txHash = await walletClient.writeContract(request);
+    await waitForSuccess(txHash);
+    const { reveal } = await purchaseHint({ playerAddress: address, roundId, hintType, txHash });
+    setHints((h) => ({ ...h, [hintType]: reveal }));
+  }
+
   function nextRound() {
     setCurrentRound((r) => r + 1);
     setRoundState("guessing");
@@ -233,6 +277,7 @@ export default function PlayPage() {
     setLastResult(null);
     setMapExpanded(false);
     setImgZoom(1);
+    setHints({});
   }
 
   if (!isReady || !isConnected) return null;
@@ -287,6 +332,13 @@ export default function PlayPage() {
           >
             {address ? "Play" : "Connect wallet to play"}
           </button>
+
+          {address && (
+            <div className="w-full max-w-sm flex flex-col items-center gap-4">
+              <StreakCard info={streakInfo} onBuyFreeze={buyFreezeOnChain} />
+              <GoodDollarClaimCard {...goodDollar} />
+            </div>
+          )}
 
           {!address && isConnected && (
             <p className="text-xs text-red-400 font-medium break-all max-w-sm text-center">
@@ -448,19 +500,22 @@ export default function PlayPage() {
             />
           </div>
 
-          {/* Guess bar — built onto the map itself */}
+          {/* Guess bar — built onto the map itself, with paid hints above it */}
           {roundState === "guessing" && (
-            <div className="shrink-0 z-40 bg-white border-t-2 border-black p-3 flex items-center justify-between gap-3">
-              <span className="text-xs font-bold text-gray-500 truncate hidden sm:inline">
-                {pin ? `${pin.lat.toFixed(3)}, ${pin.lng.toFixed(3)}` : "Tap the map to place your pin"}
-              </span>
-              <button
-                disabled={!pin}
-                onClick={handleConfirm}
-                className="btn-duo-primary py-3.5 px-8 text-lg whitespace-nowrap flex-1 sm:flex-none"
-              >
-                Guess
-              </button>
+            <div className="shrink-0 z-40 bg-white border-t-2 border-black p-3 space-y-2">
+              <HintsControl purchased={hints} onBuy={buyHintOnChain} />
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs font-bold text-gray-500 truncate hidden sm:inline">
+                  {pin ? `${pin.lat.toFixed(3)}, ${pin.lng.toFixed(3)}` : "Tap the map to place your pin"}
+                </span>
+                <button
+                  disabled={!pin}
+                  onClick={handleConfirm}
+                  className="btn-duo-primary py-3.5 px-8 text-lg whitespace-nowrap flex-1 sm:flex-none"
+                >
+                  Guess
+                </button>
+              </div>
             </div>
           )}
 
@@ -546,6 +601,56 @@ function StreakCard({
       </p>
 
       {error && <p className="text-xs text-red-500 font-semibold text-center">{error}</p>}
+    </div>
+  );
+}
+
+function HintsControl({
+  purchased,
+  onBuy,
+}: {
+  purchased: Record<string, string>;
+  onBuy: (hintType: HintType, cost: string) => Promise<void>;
+}) {
+  const [busy, setBusy] = useState<HintType | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function handleBuy(hintType: HintType, cost: string) {
+    setBusy(hintType);
+    setError(null);
+    try {
+      await onBuy(hintType, cost);
+    } catch (e) {
+      setError(toFriendlyError(e, "Couldn't buy that hint — please try again."));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap gap-1.5">
+        {HINT_TIERS.map((tier) =>
+          purchased[tier.type] ? (
+            <span
+              key={tier.type}
+              className="text-xs font-bold px-2.5 py-1.5 rounded-full bg-brand-purpleLight text-brand-purple"
+            >
+              💡 {tier.label}: {purchased[tier.type]}
+            </span>
+          ) : (
+            <button
+              key={tier.type}
+              onClick={() => handleBuy(tier.type, tier.cost)}
+              disabled={busy !== null}
+              className="text-xs font-bold px-2.5 py-1.5 rounded-full border-2 border-gray-300 text-gray-600 hover:border-brand-purple disabled:opacity-40"
+            >
+              {busy === tier.type ? "Confirm in wallet…" : `💡 ${tier.label} (${tier.cost} G$)`}
+            </button>
+          )
+        )}
+      </div>
+      {error && <p className="text-xs text-red-500 font-semibold">{error}</p>}
     </div>
   );
 }
