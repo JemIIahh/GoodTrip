@@ -4,16 +4,22 @@
 //   useWeb3Auth()           → context & web3Auth instance (has .provider)
 //   useWeb3AuthConnect()    → connect() / isConnected
 //   useWeb3AuthDisconnect() → disconnect()
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { Web3AuthProvider as W3AProvider } from "@web3auth/modal/react";
 import {
   useWeb3Auth as useW3A,
   useWeb3AuthConnect,
   useWeb3AuthDisconnect,
 } from "@web3auth/modal/react";
+import { WagmiProvider, useAccount, useConnect, useDisconnect, useWalletClient } from "wagmi";
+import { celo } from "wagmi/chains";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { web3AuthConfig } from "@/lib/web3auth";
-import { makeWalletClient, ensureChain } from "@/lib/viem-client";
+import { wagmiConfig } from "@/lib/wagmi";
+import { makeWalletClient } from "@/lib/viem-client";
 import type { WalletClient } from "viem";
+
+export type WalletOption = { id: string; name: string; icon?: string };
 
 interface Web3AuthContextValue {
   address: string | null;
@@ -22,7 +28,8 @@ interface Web3AuthContextValue {
   isReady: boolean;
   initError: unknown;
   addressError: string | null; // diagnostic only — surfaced in the UI while this keeps breaking
-  login: () => Promise<boolean>; // returns true if user completed auth
+  walletOptions: WalletOption[]; // installed wallets to choose from (injected mode)
+  login: (connectorId?: string) => Promise<boolean>; // returns true if user completed auth
   logout: () => Promise<void>;
 }
 
@@ -33,6 +40,7 @@ const Web3AuthContext = createContext<Web3AuthContextValue>({
   isReady: false,
   initError: null,
   addressError: null,
+  walletOptions: [],
   login: async () => false,
   logout: async () => {},
 });
@@ -160,6 +168,7 @@ function InnerProvider({ children }: { children: React.ReactNode }) {
         isReady: isInitialized,
         initError,
         addressError,
+        walletOptions: [],
         login,
         logout: () => disconnect(),
       }}
@@ -169,165 +178,88 @@ function InnerProvider({ children }: { children: React.ReactNode }) {
   );
 }
 
-// ── Injected-wallet backend (MetaMask / Rabby / OKX / Coinbase, etc.) ────────
+// ── Injected-wallet backend (wagmi) ─────────────────────────────────────────
 // Temporary path used while the Web3Auth production origin whitelist is being
-// sorted out. Implements the exact same Web3AuthContext contract, so nothing
-// downstream (play, hints, streaks, GoodDollar claim, register) changes.
-// Flip NEXT_PUBLIC_WALLET_MODE to "web3auth" to switch back to social/email.
-type InjectedProvider = {
-  request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
-  on?: (event: string, handler: (...args: unknown[]) => void) => void;
-  removeListener?: (event: string, handler: (...args: unknown[]) => void) => void;
-  isMetaMask?: boolean;
-  providers?: InjectedProvider[];
-};
+// sorted out. Backed by wagmi, which handles multi-wallet EIP-6963 discovery
+// and the window.ethereum conflict robustly, and exposes the exact same
+// Web3AuthContext contract — so nothing downstream (play, hints, streaks,
+// GoodDollar claim, register) changes. Flip NEXT_PUBLIC_WALLET_MODE to
+// "web3auth" to switch back to social/email.
+const queryClient = new QueryClient();
 
-// EIP-6963 wallet detail: each installed wallet announces one of these.
-type Eip6963Detail = { info: { rdns: string; name: string }; provider: InjectedProvider };
-
-// Legacy fallback for wallets that don't yet support EIP-6963.
-function getLegacyInjectedProvider(): InjectedProvider | null {
-  if (typeof window === "undefined") return null;
-  const eth = (window as unknown as { ethereum?: InjectedProvider }).ethereum;
-  if (!eth) return null;
-  if (Array.isArray(eth.providers) && eth.providers.length > 0) {
-    return eth.providers.find((p) => p.isMetaMask) ?? eth.providers[0];
-  }
-  return eth;
+function readableError(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === "object" && "shortMessage" in err) return String((err as { shortMessage: unknown }).shortMessage);
+  if (err && typeof err === "object" && "message" in err) return String((err as { message: unknown }).message);
+  return "Couldn't connect your wallet — please try again.";
 }
 
-function InjectedInnerProvider({ children }: { children: React.ReactNode }) {
-  const [address, setAddress] = useState<string | null>(null);
-  const [isConnected, setIsConnected] = useState(false);
-  const [isReady, setIsReady] = useState(false);
+function WagmiInnerProvider({ children }: { children: React.ReactNode }) {
+  const { address, isConnected } = useAccount();
+  const { data: viemWalletClient } = useWalletClient({ chainId: celo.id });
+  const { connectAsync, connectors } = useConnect();
+  const { disconnectAsync } = useDisconnect();
   const [addressError, setAddressError] = useState<string | null>(null);
-  const [initError, setInitError] = useState<unknown>(null);
-  const [wallets, setWallets] = useState<Eip6963Detail[]>([]);
-  const [activeProvider, setActiveProvider] = useState<InjectedProvider | null>(null);
 
-  const walletClient: WalletClient | null = useMemo(
-    () => (activeProvider && address ? makeWalletClient(activeProvider, address as `0x${string}`) : null),
-    [activeProvider, address]
-  );
+  const walletClient = (viemWalletClient ?? null) as WalletClient | null;
 
-  // EIP-6963 discovery. When several wallet extensions are installed they fight
-  // over window.ethereum ("Cannot set property ethereum of #<Window>"), which
-  // makes the raw provider unreliable. The announce/request event handshake
-  // sidesteps that entirely — every installed wallet hands us its own provider.
-  useEffect(() => {
-    const onAnnounce = (event: Event) => {
-      const detail = (event as CustomEvent<Eip6963Detail>).detail;
-      if (!detail?.provider) return;
-      setWallets((prev) =>
-        prev.some((w) => w.info.rdns === detail.info.rdns) ? prev : [...prev, detail]
-      );
-    };
-    window.addEventListener("eip6963:announceProvider", onAnnounce as EventListener);
-    window.dispatchEvent(new Event("eip6963:requestProvider"));
-    setIsReady(true);
-    return () => window.removeEventListener("eip6963:announceProvider", onAnnounce as EventListener);
-  }, []);
-
-  // Best provider: a discovered EIP-6963 wallet (MetaMask first), else the
-  // legacy window.ethereum. A specific one can be forced via `preferred`.
-  const pickProvider = useCallback(
-    (preferredRdns?: string): InjectedProvider | null => {
-      if (preferredRdns) {
-        const match = wallets.find((w) => w.info.rdns === preferredRdns);
-        if (match) return match.provider;
-      }
-      if (wallets.length > 0) {
-        const mm = wallets.find((w) => /metamask/i.test(`${w.info.rdns} ${w.info.name}`));
-        return (mm ?? wallets[0]).provider;
-      }
-      return getLegacyInjectedProvider();
-    },
-    [wallets]
-  );
-
-  // Silent rehydrate of an already-authorized wallet, and no-wallet detection.
-  useEffect(() => {
-    const provider = pickProvider();
-    if (!provider) {
-      if (wallets.length === 0 && !getLegacyInjectedProvider()) setInitError(new Error("No wallet detected"));
-      return;
+  // Each installed wallet, discovered via EIP-6963, offered for the user to pick
+  // (auto-picking a locked/empty wallet is what caused "wallet must have at
+  // least one account"). Dedupe by name in case a wallet announces twice.
+  const walletOptions: WalletOption[] = useMemo(() => {
+    const seen = new Set<string>();
+    const opts: WalletOption[] = [];
+    for (const c of connectors) {
+      if (c.id === "injected" || seen.has(c.name)) continue;
+      seen.add(c.name);
+      opts.push({ id: c.id, name: c.name, icon: (c as { icon?: string }).icon });
     }
-    setInitError(null);
+    return opts;
+  }, [connectors]);
 
-    let cancelled = false;
-    provider
-      .request({ method: "eth_accounts" })
-      .then((accounts) => {
-        if (cancelled) return;
-        const addr = (accounts as string[])?.[0];
-        if (addr) {
-          setActiveProvider(provider);
-          setAddress(addr);
-          setIsConnected(true);
-        }
-      })
-      .catch(() => {});
-
-    const onAccountsChanged = (...args: unknown[]) => {
-      const accounts = args[0] as string[];
-      if (accounts?.[0]) {
-        setAddress(accounts[0]);
-        setIsConnected(true);
-      } else {
-        setAddress(null);
-        setIsConnected(false);
-      }
-    };
-    provider.on?.("accountsChanged", onAccountsChanged);
-    return () => {
-      cancelled = true;
-      provider.removeListener?.("accountsChanged", onAccountsChanged);
-    };
-  }, [pickProvider, wallets.length]);
-
-  async function login(preferredRdns?: string): Promise<boolean> {
-    const provider = pickProvider(preferredRdns);
-    if (!provider) {
-      setInitError(new Error("No wallet detected"));
+  async function login(connectorId?: string): Promise<boolean> {
+    setAddressError(null);
+    // Use the wallet the user picked; otherwise the first discovered one, then
+    // the generic injected connector as a last resort.
+    const connector =
+      (connectorId ? connectors.find((c) => c.id === connectorId) : undefined) ??
+      connectors.find((c) => c.id !== "injected") ??
+      connectors.find((c) => c.id === "injected");
+    if (!connector) {
       setAddressError("No wallet detected — install MetaMask, Rabby or OKX and reload.");
       return false;
     }
-    setAddressError(null);
     try {
-      const accounts = (await provider.request({ method: "eth_requestAccounts" })) as string[];
-      const addr = accounts?.[0];
-      if (!addr) {
-        setAddressError("Your wallet returned no account.");
-        return false;
-      }
-      setActiveProvider(provider);
-      setAddress(addr);
-      setIsConnected(true);
-      // Nudge the wallet onto Celo so later transactions don't ChainMismatch.
-      try {
-        await ensureChain(makeWalletClient(provider, addr as `0x${string}`));
-      } catch {
-        /* non-fatal here — ensureChain runs again before each transaction */
-      }
-      return true;
+      const result = await connectAsync({ connector, chainId: celo.id });
+      return (result.accounts?.length ?? 0) > 0;
     } catch (err) {
-      console.error("Injected wallet connect failed", err);
-      setAddressError(err instanceof Error ? err.message : String(err));
+      console.error("Wallet connect failed", err);
+      setAddressError(readableError(err));
       return false;
     }
   }
 
   async function logout(): Promise<void> {
-    // Injected wallets can't be force-disconnected from the dapp side; just
-    // drop our local session so the UI returns to the connect screen.
-    setActiveProvider(null);
-    setAddress(null);
-    setIsConnected(false);
+    try {
+      await disconnectAsync();
+    } catch {
+      /* ignore */
+    }
   }
 
   return (
     <Web3AuthContext.Provider
-      value={{ address, walletClient, isConnected, isReady, initError, addressError, login, logout }}
+      value={{
+        address: address ?? null,
+        walletClient,
+        isConnected,
+        isReady: true,
+        initError: null,
+        addressError,
+        walletOptions,
+        login,
+        logout,
+      }}
     >
       {children}
     </Web3AuthContext.Provider>
@@ -352,7 +284,13 @@ export function Web3AuthProvider({ children }: { children: React.ReactNode }) {
     );
   }
 
-  return <InjectedInnerProvider>{children}</InjectedInnerProvider>;
+  return (
+    <WagmiProvider config={wagmiConfig}>
+      <QueryClientProvider client={queryClient}>
+        <WagmiInnerProvider>{children}</WagmiInnerProvider>
+      </QueryClientProvider>
+    </WagmiProvider>
+  );
 }
 
 export function useWeb3Auth() {
