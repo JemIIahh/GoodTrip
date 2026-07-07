@@ -1,4 +1,5 @@
-import { mutation, query, type MutationCtx } from "./_generated/server";
+import { action, internalMutation, query, type MutationCtx } from "./_generated/server";
+import { internal } from "./_generated/api";
 import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel";
 import { verifyGDTransfer } from "./lib/verifyPayment";
@@ -91,19 +92,35 @@ export const getStreakInfo = query({
   },
 });
 
-export const purchaseStreakFreeze = mutation({
+type FreezeResult = { streakFreezes: number; costGD: string };
+
+// An action (not a mutation) because verifying the G$ payment makes an on-chain
+// RPC call, which Convex only permits in actions. The transactional DB work
+// (dedup + increment) runs in the internal mutation below.
+export const purchaseStreakFreeze = action({
   args: {
     playerAddress: v.string(),
     txHash: v.string(),
   },
-  handler: async (ctx, { playerAddress, txHash }) => {
+  handler: async (ctx, { playerAddress, txHash }): Promise<FreezeResult> => {
+    await verifyGDTransfer({ txHash, from: playerAddress, minAmountDecimal: STREAK_FREEZE_COST_GD });
+    return ctx.runMutation(internal.streaks.recordStreakFreeze, { playerAddress, txHash });
+  },
+});
+
+// Records a paid streak freeze. Internal so it's only reachable via
+// purchaseStreakFreeze, which proves payment first.
+export const recordStreakFreeze = internalMutation({
+  args: {
+    playerAddress: v.string(),
+    txHash: v.string(),
+  },
+  handler: async (ctx, { playerAddress, txHash }): Promise<FreezeResult> => {
     const alreadyUsed = await ctx.db
       .query("streak_freeze_purchases")
       .withIndex("by_tx_hash", (q) => q.eq("txHash", txHash))
       .first();
     if (alreadyUsed) throw new Error("This payment has already been used.");
-
-    await verifyGDTransfer({ txHash, from: playerAddress, minAmountDecimal: STREAK_FREEZE_COST_GD });
 
     const player = await ctx.db
       .query("players")
@@ -111,13 +128,14 @@ export const purchaseStreakFreeze = mutation({
       .unique();
     if (!player) throw new Error("Play a round first to create your profile.");
 
-    await ctx.db.patch(player._id, { streakFreezes: (player.streakFreezes ?? 0) + 1 });
+    const streakFreezes = (player.streakFreezes ?? 0) + 1;
+    await ctx.db.patch(player._id, { streakFreezes });
     await ctx.db.insert("streak_freeze_purchases", {
       playerAddress,
       costGD: STREAK_FREEZE_COST_GD,
       txHash,
     });
 
-    return { streakFreezes: (player.streakFreezes ?? 0) + 1, costGD: STREAK_FREEZE_COST_GD };
+    return { streakFreezes, costGD: STREAK_FREEZE_COST_GD };
   },
 });
