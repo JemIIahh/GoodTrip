@@ -4,7 +4,7 @@
 //   useWeb3Auth()           → context & web3Auth instance (has .provider)
 //   useWeb3AuthConnect()    → connect() / isConnected
 //   useWeb3AuthDisconnect() → disconnect()
-import { createContext, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { Web3AuthProvider as W3AProvider } from "@web3auth/modal/react";
 import {
   useWeb3Auth as useW3A,
@@ -182,12 +182,14 @@ type InjectedProvider = {
   providers?: InjectedProvider[];
 };
 
-function getInjectedProvider(): InjectedProvider | null {
+// EIP-6963 wallet detail: each installed wallet announces one of these.
+type Eip6963Detail = { info: { rdns: string; name: string }; provider: InjectedProvider };
+
+// Legacy fallback for wallets that don't yet support EIP-6963.
+function getLegacyInjectedProvider(): InjectedProvider | null {
   if (typeof window === "undefined") return null;
   const eth = (window as unknown as { ethereum?: InjectedProvider }).ethereum;
   if (!eth) return null;
-  // With several extensions installed, window.ethereum can expose a list —
-  // prefer MetaMask, else take the first. (EIP-6963 multi-wallet picker: TODO.)
   if (Array.isArray(eth.providers) && eth.providers.length > 0) {
     return eth.providers.find((p) => p.isMetaMask) ?? eth.providers[0];
   }
@@ -200,19 +202,54 @@ function InjectedInnerProvider({ children }: { children: React.ReactNode }) {
   const [isReady, setIsReady] = useState(false);
   const [addressError, setAddressError] = useState<string | null>(null);
   const [initError, setInitError] = useState<unknown>(null);
+  const [wallets, setWallets] = useState<Eip6963Detail[]>([]);
+  const [activeProvider, setActiveProvider] = useState<InjectedProvider | null>(null);
 
-  const provider = useMemo(() => getInjectedProvider(), []);
   const walletClient: WalletClient | null = useMemo(
-    () => (provider && address ? makeWalletClient(provider, address as `0x${string}`) : null),
-    [provider, address]
+    () => (activeProvider && address ? makeWalletClient(activeProvider, address as `0x${string}`) : null),
+    [activeProvider, address]
   );
 
-  // Mark ready once we've looked for a wallet, silently restore an
-  // already-authorized session, and track account switches / disconnects.
+  // EIP-6963 discovery. When several wallet extensions are installed they fight
+  // over window.ethereum ("Cannot set property ethereum of #<Window>"), which
+  // makes the raw provider unreliable. The announce/request event handshake
+  // sidesteps that entirely — every installed wallet hands us its own provider.
   useEffect(() => {
+    const onAnnounce = (event: Event) => {
+      const detail = (event as CustomEvent<Eip6963Detail>).detail;
+      if (!detail?.provider) return;
+      setWallets((prev) =>
+        prev.some((w) => w.info.rdns === detail.info.rdns) ? prev : [...prev, detail]
+      );
+    };
+    window.addEventListener("eip6963:announceProvider", onAnnounce as EventListener);
+    window.dispatchEvent(new Event("eip6963:requestProvider"));
     setIsReady(true);
+    return () => window.removeEventListener("eip6963:announceProvider", onAnnounce as EventListener);
+  }, []);
+
+  // Best provider: a discovered EIP-6963 wallet (MetaMask first), else the
+  // legacy window.ethereum. A specific one can be forced via `preferred`.
+  const pickProvider = useCallback(
+    (preferredRdns?: string): InjectedProvider | null => {
+      if (preferredRdns) {
+        const match = wallets.find((w) => w.info.rdns === preferredRdns);
+        if (match) return match.provider;
+      }
+      if (wallets.length > 0) {
+        const mm = wallets.find((w) => /metamask/i.test(`${w.info.rdns} ${w.info.name}`));
+        return (mm ?? wallets[0]).provider;
+      }
+      return getLegacyInjectedProvider();
+    },
+    [wallets]
+  );
+
+  // Silent rehydrate of an already-authorized wallet, and no-wallet detection.
+  useEffect(() => {
+    const provider = pickProvider();
     if (!provider) {
-      setInitError(new Error("No wallet detected"));
+      if (wallets.length === 0 && !getLegacyInjectedProvider()) setInitError(new Error("No wallet detected"));
       return;
     }
     setInitError(null);
@@ -224,6 +261,7 @@ function InjectedInnerProvider({ children }: { children: React.ReactNode }) {
         if (cancelled) return;
         const addr = (accounts as string[])?.[0];
         if (addr) {
+          setActiveProvider(provider);
           setAddress(addr);
           setIsConnected(true);
         }
@@ -245,11 +283,13 @@ function InjectedInnerProvider({ children }: { children: React.ReactNode }) {
       cancelled = true;
       provider.removeListener?.("accountsChanged", onAccountsChanged);
     };
-  }, [provider]);
+  }, [pickProvider, wallets.length]);
 
-  async function login(): Promise<boolean> {
+  async function login(preferredRdns?: string): Promise<boolean> {
+    const provider = pickProvider(preferredRdns);
     if (!provider) {
       setInitError(new Error("No wallet detected"));
+      setAddressError("No wallet detected — install MetaMask, Rabby or OKX and reload.");
       return false;
     }
     setAddressError(null);
@@ -260,6 +300,7 @@ function InjectedInnerProvider({ children }: { children: React.ReactNode }) {
         setAddressError("Your wallet returned no account.");
         return false;
       }
+      setActiveProvider(provider);
       setAddress(addr);
       setIsConnected(true);
       // Nudge the wallet onto Celo so later transactions don't ChainMismatch.
@@ -270,6 +311,7 @@ function InjectedInnerProvider({ children }: { children: React.ReactNode }) {
       }
       return true;
     } catch (err) {
+      console.error("Injected wallet connect failed", err);
       setAddressError(err instanceof Error ? err.message : String(err));
       return false;
     }
@@ -278,6 +320,7 @@ function InjectedInnerProvider({ children }: { children: React.ReactNode }) {
   async function logout(): Promise<void> {
     // Injected wallets can't be force-disconnected from the dapp side; just
     // drop our local session so the UI returns to the connect screen.
+    setActiveProvider(null);
     setAddress(null);
     setIsConnected(false);
   }

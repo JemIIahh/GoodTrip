@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { LoadingIcon } from "@/components/ui/LoadingIcon";
 
 export function LoginButton() {
-  const { login, isReady, isConnected, initError } = useWeb3Auth();
+  const { login, isReady, isConnected, initError, addressError } = useWeb3Auth();
   const router = useRouter();
 
   async function handleLogin() {
@@ -38,12 +38,17 @@ export function LoginButton() {
   }
 
   return (
-    <button
-      onClick={handleLogin}
-      disabled={!isReady}
-      className="btn-duo-primary w-full text-lg disabled:cursor-wait flex items-center justify-center"
-    >
-      {isReady ? "Connect Wallet" : <LoadingIcon size={22} />}
-    </button>
+    <div className="space-y-3">
+      <button
+        onClick={handleLogin}
+        disabled={!isReady}
+        className="btn-duo-primary w-full text-lg disabled:cursor-wait flex items-center justify-center"
+      >
+        {isReady ? "Connect Wallet" : <LoadingIcon size={22} />}
+      </button>
+      {addressError && (
+        <p className="text-sm font-semibold text-red-500">{addressError}</p>
+      )}
+    </div>
   );
 }
