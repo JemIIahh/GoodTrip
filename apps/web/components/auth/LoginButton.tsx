@@ -28,7 +28,7 @@ export function LoginButton() {
     return (
       <div className="space-y-3">
         <p className="text-sm font-semibold text-red-500">
-          Couldn't reach Web3Auth — check your network connection (or disable any ad blocker/VPN) and try again.
+          No wallet detected — install a wallet (MetaMask, Rabby, OKX…), then try again.
         </p>
         <button onClick={() => window.location.reload()} className="btn-duo-outline w-full text-lg">
           Retry
@@ -43,7 +43,7 @@ export function LoginButton() {
       disabled={!isReady}
       className="btn-duo-primary w-full text-lg disabled:cursor-wait flex items-center justify-center"
     >
-      {isReady ? "Play with Email / Google" : <LoadingIcon size={22} />}
+      {isReady ? "Connect Wallet" : <LoadingIcon size={22} />}
     </button>
   );
 }

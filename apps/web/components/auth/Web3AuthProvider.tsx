@@ -12,7 +12,7 @@ import {
   useWeb3AuthDisconnect,
 } from "@web3auth/modal/react";
 import { web3AuthConfig } from "@/lib/web3auth";
-import { makeWalletClient } from "@/lib/viem-client";
+import { makeWalletClient, ensureChain } from "@/lib/viem-client";
 import type { WalletClient } from "viem";
 
 interface Web3AuthContextValue {
@@ -169,17 +169,147 @@ function InnerProvider({ children }: { children: React.ReactNode }) {
   );
 }
 
-export function Web3AuthProvider({ children }: { children: React.ReactNode }) {
-  // Skip Web3Auth entirely when no clientId is configured (avoids SDK throw in dev).
-  if (!process.env.NEXT_PUBLIC_WEB3AUTH_CLIENT_ID) {
-    return <>{children}</>;
+// ── Injected-wallet backend (MetaMask / Rabby / OKX / Coinbase, etc.) ────────
+// Temporary path used while the Web3Auth production origin whitelist is being
+// sorted out. Implements the exact same Web3AuthContext contract, so nothing
+// downstream (play, hints, streaks, GoodDollar claim, register) changes.
+// Flip NEXT_PUBLIC_WALLET_MODE to "web3auth" to switch back to social/email.
+type InjectedProvider = {
+  request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
+  on?: (event: string, handler: (...args: unknown[]) => void) => void;
+  removeListener?: (event: string, handler: (...args: unknown[]) => void) => void;
+  isMetaMask?: boolean;
+  providers?: InjectedProvider[];
+};
+
+function getInjectedProvider(): InjectedProvider | null {
+  if (typeof window === "undefined") return null;
+  const eth = (window as unknown as { ethereum?: InjectedProvider }).ethereum;
+  if (!eth) return null;
+  // With several extensions installed, window.ethereum can expose a list —
+  // prefer MetaMask, else take the first. (EIP-6963 multi-wallet picker: TODO.)
+  if (Array.isArray(eth.providers) && eth.providers.length > 0) {
+    return eth.providers.find((p) => p.isMetaMask) ?? eth.providers[0];
+  }
+  return eth;
+}
+
+function InjectedInnerProvider({ children }: { children: React.ReactNode }) {
+  const [address, setAddress] = useState<string | null>(null);
+  const [isConnected, setIsConnected] = useState(false);
+  const [isReady, setIsReady] = useState(false);
+  const [addressError, setAddressError] = useState<string | null>(null);
+  const [initError, setInitError] = useState<unknown>(null);
+
+  const provider = useMemo(() => getInjectedProvider(), []);
+  const walletClient: WalletClient | null = useMemo(
+    () => (provider && address ? makeWalletClient(provider, address as `0x${string}`) : null),
+    [provider, address]
+  );
+
+  // Mark ready once we've looked for a wallet, silently restore an
+  // already-authorized session, and track account switches / disconnects.
+  useEffect(() => {
+    setIsReady(true);
+    if (!provider) {
+      setInitError(new Error("No wallet detected"));
+      return;
+    }
+    setInitError(null);
+
+    let cancelled = false;
+    provider
+      .request({ method: "eth_accounts" })
+      .then((accounts) => {
+        if (cancelled) return;
+        const addr = (accounts as string[])?.[0];
+        if (addr) {
+          setAddress(addr);
+          setIsConnected(true);
+        }
+      })
+      .catch(() => {});
+
+    const onAccountsChanged = (...args: unknown[]) => {
+      const accounts = args[0] as string[];
+      if (accounts?.[0]) {
+        setAddress(accounts[0]);
+        setIsConnected(true);
+      } else {
+        setAddress(null);
+        setIsConnected(false);
+      }
+    };
+    provider.on?.("accountsChanged", onAccountsChanged);
+    return () => {
+      cancelled = true;
+      provider.removeListener?.("accountsChanged", onAccountsChanged);
+    };
+  }, [provider]);
+
+  async function login(): Promise<boolean> {
+    if (!provider) {
+      setInitError(new Error("No wallet detected"));
+      return false;
+    }
+    setAddressError(null);
+    try {
+      const accounts = (await provider.request({ method: "eth_requestAccounts" })) as string[];
+      const addr = accounts?.[0];
+      if (!addr) {
+        setAddressError("Your wallet returned no account.");
+        return false;
+      }
+      setAddress(addr);
+      setIsConnected(true);
+      // Nudge the wallet onto Celo so later transactions don't ChainMismatch.
+      try {
+        await ensureChain(makeWalletClient(provider, addr as `0x${string}`));
+      } catch {
+        /* non-fatal here — ensureChain runs again before each transaction */
+      }
+      return true;
+    } catch (err) {
+      setAddressError(err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }
+
+  async function logout(): Promise<void> {
+    // Injected wallets can't be force-disconnected from the dapp side; just
+    // drop our local session so the UI returns to the connect screen.
+    setAddress(null);
+    setIsConnected(false);
   }
 
   return (
-    <W3AProvider config={web3AuthConfig}>
-      <InnerProvider>{children}</InnerProvider>
-    </W3AProvider>
+    <Web3AuthContext.Provider
+      value={{ address, walletClient, isConnected, isReady, initError, addressError, login, logout }}
+    >
+      {children}
+    </Web3AuthContext.Provider>
   );
+}
+
+export function Web3AuthProvider({ children }: { children: React.ReactNode }) {
+  // Temporary: connect directly with an injected wallet while the Web3Auth
+  // production origin whitelist is being fixed. Set NEXT_PUBLIC_WALLET_MODE
+  // to "web3auth" to restore the social/email + embedded-wallet flow.
+  const mode = process.env.NEXT_PUBLIC_WALLET_MODE ?? "injected";
+
+  if (mode === "web3auth") {
+    // Skip Web3Auth entirely when no clientId is configured (avoids SDK throw in dev).
+    if (!process.env.NEXT_PUBLIC_WEB3AUTH_CLIENT_ID) {
+      return <>{children}</>;
+    }
+    return (
+      <W3AProvider config={web3AuthConfig}>
+        <InnerProvider>{children}</InnerProvider>
+      </W3AProvider>
+    );
+  }
+
+  return <InjectedInnerProvider>{children}</InjectedInnerProvider>;
 }
 
 export function useWeb3Auth() {
