@@ -4,7 +4,7 @@
 //   useWeb3Auth()           → context & web3Auth instance (has .provider)
 //   useWeb3AuthConnect()    → connect() / isConnected
 //   useWeb3AuthDisconnect() → disconnect()
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { Web3AuthProvider as W3AProvider } from "@web3auth/modal/react";
 import {
   useWeb3Auth as useW3A,
@@ -83,7 +83,13 @@ function InnerProvider({ children }: { children: React.ReactNode }) {
   // `connection.ethereumProvider` from the hook — not `web3Auth.provider`,
   // which doesn't reliably reflect the active connection for custom chains.
   const provider = connection?.ethereumProvider ?? null;
-  const walletClient: WalletClient | null = provider ? makeWalletClient(provider) : null;
+  // Wait for `address` too (not just `provider`) so the client is created
+  // with its account attached — required by SDKs that read
+  // `walletClient.account` directly rather than taking an account argument.
+  const walletClient: WalletClient | null = useMemo(
+    () => (provider && address ? makeWalletClient(provider, address as `0x${string}`) : null),
+    [provider, address]
+  );
 
   // Rehydration path: covers loading the app with an already-persisted
   // Web3Auth session (isConnected flips true without our own login() call

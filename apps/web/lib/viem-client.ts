@@ -10,10 +10,14 @@ export const publicClient = createPublicClient({
   transport: http(process.env.NEXT_PUBLIC_CELO_RPC ?? "https://forno.celo.org"),
 });
 
-export function makeWalletClient(provider: unknown) {
+// `account` must be attached to the client itself (not just passed per-call)
+// for SDKs — like GoodDollar's IdentitySDK — that read `walletClient.account`
+// directly instead of accepting an account argument.
+export function makeWalletClient(provider: unknown, account?: `0x${string}`) {
   return createWalletClient({
     chain,
     transport: custom(provider as Parameters<typeof custom>[0]),
+    account,
   });
 }
 
