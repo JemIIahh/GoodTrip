@@ -1,0 +1,22 @@
+node_modules/
+.next/
+.convex/
+# convex/_generated is committed on purpose: the web app imports
+# @convex/_generated/api at build time, and Vercel doesn't run codegen.
+dist/
+out/
+.env
+.env.local
+.env*.local
+.env.production
+.env.production.local
+
+# Foundry
+contracts/out/
+contracts/cache/
+contracts/broadcast/
+contracts/lib/
+
+# Misc
+.DS_Store
+*.pem
